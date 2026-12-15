@@ -1,196 +1,268 @@
-// Top-10 word frequency: one byte scan, exact packed keys, own hash table.
-//
-// Input:  the only file in $MAKEFUN_INPUT_DIR (default /input), named <id>.in,
-//         lowercase a-z words separated by space/tab/CR/LF runs.
-// Output: $MAKEFUN_OUTPUT_DIR (default /output)/<id>.out, up to ten lines
-//         "<word> <count>", count descending, then word ascending bytewise.
-//
-// Words of up to 3 letters are counted in a direct array indexed by their
-// base-32 code (digits 1..26). Longer words go into an open-addressing
-// table. A word's first ten letters and next ten letters are each packed
-// into one exact integer (10 base-32 digits < 2^50), zero-padded on the
-// right, so numeric order of the packed keys is lexicographic order for
-// words up to 20 letters. Equality is exact: packed keys up to 20 letters,
-// a full byte comparison beyond that (the rolling hash only picks a bucket,
-// it never decides equality, so hash-colliding words stay distinct).
-
 const fs = require('fs');
 
-const POW32 = [1, 32, 1024, 32768, 1048576, 33554432, 1073741824,
-  34359738368, 1099511627776, 35184372088832, 1125899906842624];
+// POW32[i] = 32^i. Ten base-32 digits (5 bits each, values 1..26 for
+// 'a'..'z', 0 for right padding) fit exactly in a JS number (< 2^50).
+const POW32 = [
+  1,
+  32,
+  1024,
+  32768,
+  1048576,
+  33554432,
+  1073741824,
+  34359738368,
+  1099511627776,
+  35184372088832,
+  1125899906842624,
+];
 
-function solve(buf) {
-  const n = buf.length;
+function joinPath(dir, name) {
+  return dir.endsWith('/') ? dir + name : dir + '/' + name;
+}
+
+// Decode a 1-3 letter word from its direct-table index.
+// Index encoding: idx = ((v0) * 32 + v1) * 32 + v2 style accumulation,
+// so length ranges are disjoint: 1..26 (len 1), 33..858 (len 2),
+// 1057..27482 (len 3).
+function decodeShort(idx) {
+  if (idx <= 26) {
+    return String.fromCharCode(96 + idx);
+  }
+  if (idx <= 858) {
+    const v1 = idx % 32;
+    const v0 = (idx - v1) / 32;
+    return String.fromCharCode(96 + v0, 96 + v1);
+  }
+  const v2 = idx % 32;
+  const rest = (idx - v2) / 32;
+  const v1 = rest % 32;
+  const v0 = (rest - v1) / 32;
+  return String.fromCharCode(96 + v0, 96 + v1, 96 + v2);
+}
+
+// Reconstruct a word of length >= 4 from its packed keys. Words longer
+// than 20 letters are read back from the input buffer at their stored
+// start offset (the packed keys only cover the first 20 letters).
+function decodeLong(k1, k2, len, buf, start) {
+  if (len > 20) {
+    return buf.toString('ascii', start, start + len);
+  }
+  let word = '';
+  const firstCount = len < 10 ? len : 10;
+  for (let p = 0; p < firstCount; p++) {
+    const digit = Math.floor(k1 / POW32[9 - p]) % 32;
+    word += String.fromCharCode(96 + digit);
+  }
+  for (let p = 10; p < len; p++) {
+    const digit = Math.floor(k2 / POW32[19 - p]) % 32;
+    word += String.fromCharCode(96 + digit);
+  }
+  return word;
+}
+
+function processBuffer(buf) {
+  // 1-3 letter words: direct-indexed counts, no hashing at all.
+  const shortCounts = new Uint32Array(32768);
+
+  // Longer words: own open-addressing hash table (linear probing).
+  // Keys are the first 10 and next 10 letters packed base-32 and
+  // right-padded with zeros; starts/lens locate the word in buf so
+  // words over 20 letters can be verified by full byte comparison.
+  // Size the table from the input length up front: roughly
+  // inputBytes/8 slots, clamped to [1024, 131072] (benchmarked in
+  // PREP-LOG.md); grow() still handles denser distinct-word counts.
   let cap = 1024;
-  while (cap < n / 8 && cap < 131072) cap <<= 1;
+  while (cap < 131072 && cap * 8 < buf.length) {
+    cap *= 2;
+  }
   let mask = cap - 1;
-  let keys1 = new Float64Array(cap); // packed first 10 letters; 0 = empty slot
-  let keys2 = null;                  // packed letters 11..20, allocated lazily
+  let keys1 = new Float64Array(cap);
+  let keys2 = new Float64Array(cap);
   let counts = new Uint32Array(cap);
-  let starts = new Int32Array(cap);  // first occurrence offset
-  let lens = new Int32Array(cap);
-  const slots = [];                  // occupied slot indices, insertion order
-  const shortCounts = new Uint32Array(32768); // words of 1..3 letters
-  const shortSeen = [];              // code, length, start triples
+  let starts = new Uint32Array(cap);
+  let lens = new Uint32Array(cap);
+  let distinct = 0;
 
-  let i = 0;
-  while (i < n) {
-    const c0 = buf[i];
-    if (c0 < 97 || c0 > 122) { i++; continue; }
-    const start = i;
-    let code1 = 0;
-    let code2 = 0;
-    let len = 0;
-    let h = 0;
-    while (i < n) {
-      const v = buf[i] - 96;
-      if (v < 1 || v > 26) break;
-      len++;
-      if (len <= 10) code1 = code1 * 32 + v;
-      else if (len <= 20) code2 = code2 * 32 + v;
-      h = Math.imul(h, 31) + v;
-      i++;
-    }
-    if (len <= 3) {
-      if (shortCounts[code1] === 0) shortSeen.push(code1, len, start);
-      shortCounts[code1]++;
-      continue;
-    }
-    // Table words have len >= 4 here, so the padding shift fits in 30 bits.
-    const k1 = len <= 10 ? code1 * (1 << (5 * (10 - len))) : code1;
-    const k2 = len <= 10 ? 0 : (len <= 20 ? code2 * POW32[20 - len] : code2);
-    if (len > 10 && keys2 === null) keys2 = new Float64Array(cap);
-    let idx = Math.imul(h ^ len, 2654435761) & mask;
-    for (;;) {
-      const existing = keys1[idx];
-      if (existing === 0) {
-        keys1[idx] = k1;
-        if (keys2 !== null) keys2[idx] = k2;
-        counts[idx] = 1;
-        starts[idx] = start;
-        lens[idx] = len;
-        slots.push(idx);
-        if (slots.length > cap * 0.7) {
-          // Grow and rehash; recompute each bucket hash from its bytes.
-          const oldKeys1 = keys1, oldKeys2 = keys2, oldCounts = counts;
-          const oldStarts = starts, oldLens = lens;
-          const oldSlots = slots.slice();
-          cap <<= 1;
-          mask = cap - 1;
-          keys1 = new Float64Array(cap);
-          keys2 = oldKeys2 === null ? null : new Float64Array(cap);
-          counts = new Uint32Array(cap);
-          starts = new Int32Array(cap);
-          lens = new Int32Array(cap);
-          slots.length = 0;
-          for (let s = 0; s < oldSlots.length; s++) {
-            const oi = oldSlots[s];
-            const st = oldStarts[oi];
-            const ln = oldLens[oi];
-            let hh = 0;
-            for (let j = 0; j < ln; j++) hh = Math.imul(hh, 31) + (buf[st + j] - 96);
-            let ni = Math.imul(hh ^ ln, 2654435761) & mask;
-            while (keys1[ni] !== 0) ni = (ni + 1) & mask;
-            keys1[ni] = oldKeys1[oi];
-            if (keys2 !== null) keys2[ni] = oldKeys2[oi];
-            counts[ni] = oldCounts[oi];
-            starts[ni] = st;
-            lens[ni] = ln;
-            slots.push(ni);
-          }
-        }
-        break;
+  function hash(k1, k2, len) {
+    let h = Math.imul(
+      (k1 % 4294967296) ^ Math.floor(k1 / 4294967296),
+      2654435761
+    );
+    h ^= Math.imul(
+      (k2 % 4294967296) ^ Math.floor(k2 / 4294967296) ^ len,
+      1597334677
+    );
+    h ^= h >>> 16;
+    return h & mask;
+  }
+
+  function grow() {
+    const oldKeys1 = keys1;
+    const oldKeys2 = keys2;
+    const oldCounts = counts;
+    const oldStarts = starts;
+    const oldLens = lens;
+    const oldCap = cap;
+    cap *= 2;
+    mask = cap - 1;
+    keys1 = new Float64Array(cap);
+    keys2 = new Float64Array(cap);
+    counts = new Uint32Array(cap);
+    starts = new Uint32Array(cap);
+    lens = new Uint32Array(cap);
+    for (let i = 0; i < oldCap; i++) {
+      if (oldCounts[i] === 0) continue;
+      let slot = hash(oldKeys1[i], oldKeys2[i], oldLens[i]);
+      while (counts[slot] !== 0) {
+        slot = (slot + 1) & mask;
       }
-      if (existing === k1) {
-        if (len <= 10) { counts[idx]++; break; }
-        if (keys2[idx] === k2 && lens[idx] === len) {
-          if (len <= 20) { counts[idx]++; break; }
-          if (buf.compare(buf, starts[idx], starts[idx] + len, start, start + len) === 0) {
-            counts[idx]++;
+      keys1[slot] = oldKeys1[i];
+      keys2[slot] = oldKeys2[i];
+      counts[slot] = oldCounts[i];
+      starts[slot] = oldStarts[i];
+      lens[slot] = oldLens[i];
+    }
+  }
+
+  function addLong(k1, k2, len, start) {
+    let slot = hash(k1, k2, len);
+    for (;;) {
+      if (counts[slot] === 0) break;
+      if (keys1[slot] === k1 && keys2[slot] === k2 && lens[slot] === len) {
+        if (len <= 20) {
+          counts[slot]++;
+          return;
+        }
+        // Over 20 letters the packed keys are not the whole word:
+        // verify with a full byte comparison against the stored copy.
+        const storedStart = starts[slot];
+        let equal = true;
+        for (let j = 0; j < len; j++) {
+          if (buf[storedStart + j] !== buf[start + j]) {
+            equal = false;
             break;
           }
         }
+        if (equal) {
+          counts[slot]++;
+          return;
+        }
       }
-      idx = (idx + 1) & mask;
+      slot = (slot + 1) & mask;
     }
-  }
-
-  // Keep the best ten, sorted by count descending then word ascending.
-  const topCounts = new Int32Array(10);
-  const topLens = new Int32Array(10);
-  const topStarts = new Int32Array(10);
-  const topKeys1 = new Float64Array(10);
-  const topKeys2 = new Float64Array(10);
-  let topCount = 0;
-
-  function compareToTop(k1, k2, len, start, j) {
-    if (len <= 20 && topLens[j] <= 20) {
-      if (k1 !== topKeys1[j]) return k1 < topKeys1[j] ? -1 : 1;
-      if (k2 !== topKeys2[j]) return k2 < topKeys2[j] ? -1 : 1;
-      return 0;
-    }
-    const m = len < topLens[j] ? len : topLens[j];
-    for (let x = 0; x < m; x++) {
-      const d = buf[start + x] - buf[topStarts[j] + x];
-      if (d !== 0) return d;
-    }
-    return len - topLens[j];
-  }
-
-  function consider(count, k1, k2, len, start) {
-    if (topCount === 10) {
-      if (count < topCounts[9]) return;
-      if (count === topCounts[9] && compareToTop(k1, k2, len, start, 9) >= 0) return;
-    }
-    let j = topCount < 10 ? topCount : 9;
-    while (j > 0) {
-      if (topCounts[j - 1] > count) break;
-      if (topCounts[j - 1] === count && compareToTop(k1, k2, len, start, j - 1) > 0) break;
-      if (j < 10) {
-        topCounts[j] = topCounts[j - 1];
-        topKeys1[j] = topKeys1[j - 1];
-        topKeys2[j] = topKeys2[j - 1];
-        topLens[j] = topLens[j - 1];
-        topStarts[j] = topStarts[j - 1];
+    // New distinct word. Grow first if the load factor would pass 0.7,
+    // then find a fresh empty slot (the word is known to be absent).
+    if ((distinct + 1) * 10 > cap * 7) {
+      grow();
+      slot = hash(k1, k2, len);
+      while (counts[slot] !== 0) {
+        slot = (slot + 1) & mask;
       }
-      j--;
     }
-    topCounts[j] = count;
-    topKeys1[j] = k1;
-    topKeys2[j] = k2;
-    topLens[j] = len;
-    topStarts[j] = start;
-    if (topCount < 10) topCount++;
+    keys1[slot] = k1;
+    keys2[slot] = k2;
+    counts[slot] = 1;
+    starts[slot] = start;
+    lens[slot] = len;
+    distinct++;
   }
 
-  for (let s = 0; s < slots.length; s++) {
-    const idx = slots[s];
-    const count = counts[idx];
-    if (topCount === 10 && count < topCounts[9]) continue;
-    consider(count, keys1[idx], keys2 === null ? 0 : keys2[idx], lens[idx], starts[idx]);
+  // Single byte scan. Word state (length, short code, packed keys) is
+  // accumulated letter by letter; a sentinel separator at i == length
+  // flushes a trailing word with no terminator.
+  let start = -1;
+  let len = 0;
+  let code = 0;
+  let k1 = 0;
+  let k2 = 0;
+  for (let i = 0; i <= buf.length; i++) {
+    const b = i < buf.length ? buf[i] : 32;
+    if (b >= 97 && b <= 122) {
+      if (start < 0) {
+        start = i;
+        len = 0;
+        code = 0;
+        k1 = 0;
+        k2 = 0;
+      }
+      const v = b - 96;
+      if (len < 3) code = code * 32 + v;
+      if (len < 10) k1 = k1 * 32 + v;
+      else if (len < 20) k2 = k2 * 32 + v;
+      len++;
+    } else if (start >= 0) {
+      if (len <= 3) {
+        shortCounts[code]++;
+      } else {
+        let pk1 = k1;
+        let pk2 = k2;
+        if (len < 10) pk1 *= POW32[10 - len];
+        else if (len < 20) pk2 *= POW32[20 - len];
+        addLong(pk1, pk2, len, start);
+      }
+      start = -1;
+    }
   }
-  for (let s = 0; s < shortSeen.length; s += 3) {
-    const code = shortSeen[s];
-    const len = shortSeen[s + 1];
-    const count = shortCounts[code];
-    if (topCount === 10 && count < topCounts[9]) continue;
-    consider(count, code * POW32[10 - len], 0, len, shortSeen[s + 2]);
+
+  // Sorted top-10 insertion: count descending, then word ascending.
+  const topWords = [];
+  const topCounts = [];
+  function consider(word, count) {
+    let pos = topWords.length;
+    for (let i = 0; i < topWords.length; i++) {
+      if (
+        count > topCounts[i] ||
+        (count === topCounts[i] && word < topWords[i])
+      ) {
+        pos = i;
+        break;
+      }
+    }
+    if (pos >= 10) return;
+    topWords.splice(pos, 0, word);
+    topCounts.splice(pos, 0, count);
+    if (topWords.length > 10) {
+      topWords.pop();
+      topCounts.pop();
+    }
+  }
+
+  for (let idx = 1; idx < 32768; idx++) {
+    const count = shortCounts[idx];
+    if (count === 0) continue;
+    if (topWords.length === 10 && count < topCounts[9]) continue;
+    consider(decodeShort(idx), count);
+  }
+  for (let slot = 0; slot < cap; slot++) {
+    const count = counts[slot];
+    if (count === 0) continue;
+    if (topWords.length === 10 && count < topCounts[9]) continue;
+    consider(
+      decodeLong(keys1[slot], keys2[slot], lens[slot], buf, starts[slot]),
+      count
+    );
   }
 
   let out = '';
-  for (let j = 0; j < topCount; j++) {
-    out += buf.toString('latin1', topStarts[j], topStarts[j] + topLens[j]) +
-      ' ' + topCounts[j] + '\n';
+  for (let i = 0; i < topWords.length; i++) {
+    out += topWords[i] + ' ' + topCounts[i] + '\n';
   }
   return out;
 }
 
-const inputDir = process.env.MAKEFUN_INPUT_DIR || '/input';
-const outputDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
-const names = fs.readdirSync(inputDir);
-const name = names.find((entry) => entry.endsWith('.in')) || names[0];
-if (name !== undefined) {
-  const id = name.endsWith('.in') ? name.slice(0, -3) : name;
-  const buf = fs.readFileSync(inputDir + '/' + name);
-  fs.writeFileSync(outputDir + '/' + id + '.out', solve(buf));
+function main() {
+  const inputDir = process.env.MAKEFUN_INPUT_DIR || '/input';
+  const outputDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
+  fs.mkdirSync(outputDir, { recursive: true });
+  const names = fs.readdirSync(inputDir);
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    if (!name.endsWith('.in')) continue;
+    const buf = fs.readFileSync(joinPath(inputDir, name));
+    const out = processBuffer(buf);
+    const outName = name.slice(0, name.length - 3) + '.out';
+    fs.writeFileSync(joinPath(outputDir, outName), out);
+  }
 }
+
+main();
